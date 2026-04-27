@@ -1,0 +1,290 @@
+// Mifal Layer Strategy — Postgres Schema
+// Tracks agent-factory layer maturity, provider evidence, and MIFAL positioning recommendations
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Fixed Taxonomy ───────────────────────────────────────────────────────────
+// The 7 layers are inputs, not outputs. Do not add/remove without deep review.
+
+model Layer {
+  id          String   @id @default(cuid())
+  slug        String   @unique // inference, agent-primitives, orchestration, control-plane, protocol, workspace, trust-safety
+  name        String             // Human-readable name
+  description String             // What this layer does
+  position    Int               // Stack order (1-7)
+  createdAt   DateTime @default(now())
+
+  subDimensions    LayerSubDimension[]
+  providerScores   ProviderLayerScore[]
+  maturityScores   LayerMaturityScore[]
+  recommendations  PerLayerRecommendation[]
+}
+
+model LayerSubDimension {
+  id          String  @id @default(cuid())
+  layerId     String
+  layer       Layer   @relation(fields: [layerId], references: [id], onDelete: Cascade)
+  slug        String  // e.g. "tokens-per-second", "install-base"
+  name        String  // Human-readable
+  definition  String  // What this dimension measures
+  scale       String  // e.g. "0-100", "low/med/high", "$/M-tokens"
+  weight      Float   @default(1.0) // Relative importance within the layer
+  createdAt   DateTime @default(now())
+
+  providerScores ProviderLayerScore[]
+
+  @@unique([layerId, slug])
+}
+
+// ─── Providers ────────────────────────────────────────────────────────────────
+
+model Provider {
+  id           String   @id @default(cuid())
+  name         String   // "OpenAI", "Anthropic", "LangChain"
+  shortName    String?  // "CC" for Claude Code
+  website      String?
+  category     String   // competitor | partner | benchmark | irrelevant
+  primaryLayer String?  // Which layer is this provider's core?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  scores       ProviderLayerScore[]
+  mentions     BriefMention[]
+
+  @@index([category])
+  @@index([primaryLayer])
+}
+
+// ─── Per-Provider × Per-Layer Scores ──────────────────────────────────────────
+// Raw evidence: what does each provider score on each layer's sub-dimensions?
+
+model ProviderLayerScore {
+  id          String   @id @default(cuid())
+  providerId  String
+  provider    Provider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  layerId     String
+  layer       Layer    @relation(fields: [layerId], references: [id], onDelete: Cascade)
+  subDimId    String?
+  subDim      LayerSubDimension? @relation(fields: [subDimId], references: [id], onDelete: SetNull)
+
+  // Score value — format depends on subDim.scale
+  value       Float?
+  valueText   String?  // For non-numeric scales (low/med/high → "high")
+  confidence  Float?   // 0-1, how certain we are
+  evidence    String?  // Source: "from mifal-research", "brief #agent-harry/2026-04-25"
+  refreshId   String?  // Links to the refresh cycle that produced this score
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([providerId, layerId])
+  @@index([layerId])
+}
+
+// ─── Layer Maturity Scores ────────────────────────────────────────────────────
+// Aggregated maturity of each layer across all providers.
+// This is the core "how mature is this layer?" unit of analysis.
+
+model LayerMaturityScore {
+  id          String   @id @default(cuid())
+  layerId     String
+  layer       Layer    @relation(fields: [layerId], references: [id], onDelete: Cascade)
+
+  // Composite maturity score (0-100)
+  maturityScore    Float
+  trajectory       String   // improving | stagnant | declining
+  trajectoryDelta Float?   // e.g. +3.2 points over last refresh
+
+  // Sub-dimension breakdown stored as JSON for flexibility
+  breakdown    Json?   // { "tokens_per_sec": 72, "cost_per_m": 65, ... }
+
+  confidence   Float   @default(0.5)
+  evidenceCount Int     @default(0) // How many provider scores back this
+
+  refreshId    String
+  createdAt    DateTime @default(now())
+
+  @@unique([layerId, refreshId])
+  @@index([refreshId])
+}
+
+// ─── Per-Layer Recommendations ────────────────────────────────────────────────
+// What should MIFAL do about each layer?
+
+model PerLayerRecommendation {
+  id          String   @id @default(cuid())
+  layerId     String
+  layer       Layer    @relation(fields: [layerId], references: [id], onDelete: Cascade)
+
+  decision    String   // build | compete | partner | skip | wait
+  confidence  Float    // 0-1
+  justification String
+  keyEvidence String[] // Supporting facts
+
+  refreshId   String
+  createdAt    DateTime @default(now())
+
+  @@unique([layerId, refreshId])
+  @@index([refreshId])
+}
+
+// ─── MIFAL Positioning ───────────────────────────────────────────────────────
+// The headline output: where should MIFAL plant the flag?
+
+model MIFALPositioning {
+  id          String   @id @default(cuid())
+  refreshId   String   @unique
+
+  // The flag-plant decision
+  primaryLayer    String   // Layer slug — MIFAL's main bet
+  secondaryLayer  String?  // Layer slug — supporting bet
+  skipLayers     String[] // Layer slugs to ignore for now
+
+  rationale      String
+  confidence    Float    // 0-1
+  riskFactors   String[]
+
+  // Discovery signals that drove this positioning
+  discoverySignalIds String[]
+
+  // SHARPEN-test backing
+  sharpenEvidence String?  // What strategic call did this inform?
+
+  createdAt    DateTime @default(now())
+}
+
+// ─── Cross-Brief Synthesis ────────────────────────────────────────────────────
+// Emergent signals not present in any individual brief.
+// This is the DISCOVERY-test evidence.
+
+model CrossBriefSignal {
+  id          String   @id @default(cuid())
+  refreshId   String
+
+  signalType  String   // gap | shift | emerging-layer-hint | competitor-move | market-shift
+  title       String   // One-line description
+  description String   // Full analysis
+  salience    String   // high | medium | low — how confident we are this is real
+
+  // Evidence
+  supportingBriefs String[] // Brief IDs/content that surfaced this
+  supportingProviders String[] // Provider names that evidence this signal
+
+  // Actions
+  suggestedDecision String? // What this might imply for MIFAL
+  flagged          Boolean @default(false) // Has leadership reviewed?
+
+  createdAt    DateTime @default(now())
+
+  @@index([signalType])
+  @@index([salience])
+}
+
+// ─── Research Briefs (Input) ─────────────────────────────────────────────────
+// Incoming research from #agent-harry or other sources
+
+model ResearchBrief {
+  id          String   @id @default(cuid())
+  source      String   // "slack#agent-harry", "web", "manual"
+  sourceUrl   String?
+  date        DateTime
+  title       String
+  content     String   // Full text / transcript
+  rawJson     Json?    // Original payload if applicable
+
+  // Extracted signals
+  providersMentioned Provider[] @relation("BriefMentions")
+  summary      String?  // LLM-generated summary
+  keySignals   String[] // One-line signals extracted
+
+  ingestStatus String   @default("pending") // pending | processed | error
+  refreshId    String?  // Which refresh cycle processed this
+
+  createdAt    DateTime @default(now())
+
+  @@index([source])
+  @@index([date])
+  @@index([ingestStatus])
+}
+
+// ─── Brief → Provider Junction ─────────────────────────────────────────────────
+
+model BriefMention {
+  briefId     String
+  brief       ResearchBrief @relation(fields: [briefId], references: [id], onDelete: Cascade)
+  providerId  String
+  provider    Provider  @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  layerSlug   String?   // Which layer this provider is relevant to in this brief
+  context     String?   // How provider was mentioned
+
+  @@id([briefId, providerId])
+}
+
+// ─── Refresh Cycles ───────────────────────────────────────────────────────────
+// Each 2x/week run produces a new snapshot
+
+model RefreshCycle {
+  id          String   @id @default(cuid())
+  scheduledAt DateTime
+  triggeredAt DateTime? // When it actually ran
+  status      String   @default("scheduled") // scheduled | running | complete | error
+
+  briefsProcessed Int     @default(0)
+  signalsEmitted  Int     @default(0)
+
+  errorMessage String?
+
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // Linked outputs
+  maturityScores   LayerMaturityScore[]
+  recommendations PerLayerRecommendation[]
+  positioning    MIFALPositioning?
+
+  @@index([status])
+  @@index([scheduledAt])
+}
+
+// ─── MAU / Usage Data ────────────────────────────────────────────────────────
+// Market signals: MAU, growth, sentiment
+
+model MAUDataPoint {
+  id          String   @id @default(cuid())
+  providerId  String?
+  // provider    Provider? @relation(fields: [providerId], references: [id])
+
+  metric      String   // "monthly_active_users" | "daily_active_users" | "api_calls" | "revenue"
+  value       Float
+  unit        String?  // "users" | "calls" | "dollars"
+  period      String   // "2026-04" | "2026-Q1"
+
+  source      String   // Where this came from: "company_filings" | "third_party" | "estimate"
+  confidence  Float    @default(0.5) // 0-1
+
+  createdAt   DateTime @default(now())
+
+  @@index([providerId, metric, period])
+}
+
+model SentimentDataPoint {
+  id          String   @id @default(cuid())
+  providerId  String?
+  // provider    Provider? @relation(fields: [providerId], references: [id])
+
+  source      String   // "github_stars" | "reddit_sentiment" | "twitter" | "hackernews" | "developer_surveys"
+  metric      String   // "stars" | "sentiment_score" | "mention_count" | "nps"
+  value       Float
+  valueText   String?  // "positive" | "negative" | "neutral" for sentiment
+  period      String   // "2026-04" | "2026-04-week3"
+
+  createdAt   DateTime @default(now())
+
+  @@index([providerId, source, period])
+}
